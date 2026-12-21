@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,7 +56,8 @@ func stubMXResolver(t *testing.T, r mxResolver) {
 	orig := defaultMXResolver
 	defaultMXResolver = r
 	resetMXCache()
-	t.Cleanup(func() { defaultMXResolver = orig; resetMXCache() })
+	resetHostResolveCache()
+	t.Cleanup(func() { defaultMXResolver = orig; resetMXCache(); resetHostResolveCache() })
 }
 
 func enableTrustProxyHeaders(t *testing.T) {
@@ -1344,5 +1347,132 @@ func TestValidateEmailHandlerTrailingJSONAndNilBody(t *testing.T) {
 	validateEmailHandler(rec2, req2)
 	if rec2.Code != http.StatusBadRequest {
 		t.Fatalf("nil body: status=%d, want 400, no panic (body: %s)", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestWithAPIKeyAuthHashMode(t *testing.T) {
+	called := 0
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called++
+		w.WriteHeader(http.StatusOK)
+	})
+	sum := sha256.Sum256([]byte("s3cret-key"))
+	hashHex := hex.EncodeToString(sum[:])
+	h := withAPIKeyAuth(inner, "sha256:"+hashHex)
+	do := func(key string) int {
+		req := httptest.NewRequest(http.MethodPost, "/validate/email", nil)
+		if key != "" {
+			req.Header.Set("X-API-Key", key)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := do("s3cret-key"); code != http.StatusOK {
+		t.Errorf("raw key in hash mode: status=%d, want 200", code)
+	}
+	if code := do(hashHex); code != http.StatusUnauthorized {
+		t.Errorf("presenting the hash itself: status=%d, want 401", code)
+	}
+	if code := do("wrong"); code != http.StatusUnauthorized {
+		t.Errorf("wrong key: status=%d, want 401", code)
+	}
+	if code := do(""); code != http.StatusUnauthorized {
+		t.Errorf("no key: status=%d, want 401", code)
+	}
+	if called != 1 {
+		t.Errorf("inner called %d times, want 1", called)
+	}
+}
+
+type fakeHostResolver struct {
+	mu    sync.Mutex
+	calls int
+	ips   []string
+	err   error
+}
+
+func (f *fakeHostResolver) LookupMX(context.Context, string) ([]*net.MX, error) {
+	return nil, f.err
+}
+
+func (f *fakeHostResolver) LookupHost(context.Context, string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.ips, f.err
+}
+
+func (f *fakeHostResolver) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func TestHostResolveCache(t *testing.T) {
+	fr := &fakeHostResolver{ips: []string{"203.0.113.4"}}
+	stubMXResolver(t, fr)
+	for i := 0; i < 2; i++ {
+		ips, err := lookupHostFunc(context.Background(), "cache-host.example.com")
+		if err != nil || len(ips) == 0 {
+			t.Fatalf("positive call %d: ips=%v err=%v", i+1, ips, err)
+		}
+	}
+	if got := fr.callCount(); got != 1 {
+		t.Fatalf("positive: resolver calls=%d, want 1 (second from cache)", got)
+	}
+	fr2 := &fakeHostResolver{err: errors.New("nxdomain")}
+	stubMXResolver(t, fr2)
+	for i := 0; i < 2; i++ {
+		if _, err := lookupHostFunc(context.Background(), "missing-host.example.com"); err == nil {
+			t.Fatalf("negative call %d: want error", i+1)
+		}
+	}
+	if got := fr2.callCount(); got != 1 {
+		t.Fatalf("negative: resolver calls=%d, want 1 (second from cache)", got)
+	}
+}
+
+func TestLoadMXProbeTimeout(t *testing.T) {
+	cases := []struct {
+		val  string
+		want time.Duration
+	}{
+		{"", 4 * time.Second},
+		{"9", 9 * time.Second},
+		{"abc", 4 * time.Second},
+		{"-3", 4 * time.Second},
+		{"0", 4 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Setenv("MX_PROBE_TIMEOUT", tc.val)
+		if got := loadMXProbeTimeout(); got != tc.want {
+			t.Errorf("MX_PROBE_TIMEOUT=%q: got %s, want %s", tc.val, got, tc.want)
+		}
+	}
+}
+
+func TestValidateEmailHandlerUsesMXProbeTimeout(t *testing.T) {
+	stubMXResolver(t, fakeMXResolver{records: []*net.MX{{Host: "mx1.example.com.", Pref: 10}}})
+	stubLookupHost(t, []string{"192.0.2.1"}, nil)
+	origTimeout := mxProbeTimeout
+	mxProbeTimeout = 7 * time.Second
+	t.Cleanup(func() { mxProbeTimeout = origTimeout })
+	var gotTimeout time.Duration
+	origProbe := directProbeFunc
+	directProbeFunc = func(_ context.Context, _, _, _, _ string, timeout time.Duration) mxCheckResult {
+		gotTimeout = timeout
+		return mxCheckResult{Status: "accepted", Code: 250, Host: "mx1.example.com"}
+	}
+	t.Cleanup(func() { directProbeFunc = origProbe })
+	req := httptest.NewRequest("POST", "/validate/email", strings.NewReader(`{"email":"user@example.com"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	validateEmailHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if gotTimeout != 7*time.Second {
+		t.Errorf("direct probe timeout=%s, want 7s (mxProbeTimeout)", gotTimeout)
 	}
 }

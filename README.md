@@ -105,8 +105,10 @@ never stored in code):
 | `SMTP_TIMEOUT` | `6` | Relay probe overall timeout in seconds. Raise it (e.g. `60` in `.env`) if you see `rcpt_to: read tcp ...: i/o timeout` errors and need the relay's verdict. |
 | `MX_DNS_SERVER` | *(system default)* | DNS server used for **MX lookups**. Set to your router (e.g. `192.168.1.1`, from `/etc/resolv.conf`) if MX lookups are slow or come back empty due to dead IPv6 nameservers ahead of it. |
 | `MX_PROBE` | *(on)* | Set to `off`/`false`/`0`/`no` to disable the **direct** MX probe (`mx_check`); the relay check still runs if configured |
+| `MX_PROBE_TIMEOUT` | `4` | Direct MX probe overall timeout in seconds. Lower values answer faster on greeting-delay (tarpit) servers but may miss their verdict (falls back to relay/MX presence); raise if your logs show many `greeting: ... i/o timeout` errors on domains that should be accepted/rejected definitively. |
 | `TRUST_PROXY_HEADERS` | `false` (auto-`true` with mTLS) | Honour `X-Forwarded-For`/`X-Real-IP` as the client IP for rate limiting. Set `true` **only** when the Next.js frontend is the sole caller of this port (e.g. plain-HTTP localhost dev); otherwise anyone reaching the port could spoof IPs to evade limits. With mTLS on, headers are trusted automatically (the client cert proves the caller). |
 | `VALIDATOR_API_KEY` | *(unset = off)* | Optional shared secret: callers must send it as the `X-API-Key` header (all routes except `/health`). Defence in depth on top of mTLS, or the main auth control when TLS is terminated elsewhere. Set the same value in the Next.js server env and send the header in its fetch. |
+| `VALIDATOR_API_KEY_HASH` | *(unset)* | Preferred alternative: SHA256 hex (64 chars) of the API key, e.g. `printf %s "$KEY" \| shasum -a 256`. Callers still send the raw key; Go hashes it and compares hashes, so the raw key need not be stored here and a leaked hash cannot be replayed as the key. Takes precedence over `VALIDATOR_API_KEY`. |
 | `PROBE_ALLOW_PRIVATE_HOSTS` | `false` | Allow direct MX probes to non-public IPs. Leave off: the probe dials only public IPs so a submitted domain cannot make the validator connect to LAN hosts. Local-dev/testing only. |
 | `CORS_ALLOWED_ORIGINS` | *(unset = `*`)* | Comma-separated browser origins allowed by CORS. Set to your frontend origin(s) if browsers ever call this API directly; set empty to send no CORS headers. Server-to-server callers ignore CORS entirely. |
 | `HTTP_BIND_ADDR` | *(all interfaces)* | Bind address, e.g. `127.0.0.1` when the frontend runs on the same host — the port then isn't reachable from the network at all. |
@@ -151,7 +153,7 @@ The relay (`smtp_check`) result looks like:
 
 Notes: credentials are never sent over plaintext (the relay must offer
 `STARTTLS`, and its certificate is verified). The relay probe has a
-6-second timeout (`SMTP_TIMEOUT`), the direct MX probe 6 seconds, so enabled checks
+6-second timeout (`SMTP_TIMEOUT`), the direct MX probe 4 seconds (`MX_PROBE_TIMEOUT`), so enabled checks
 make responses a few seconds slower. See the limitations below about
 what a relay accepting a recipient does and does not prove.
 
@@ -380,7 +382,7 @@ console.log(data.smtp_check);  // relay probe { status: 'accepted', code: 250 }
 | Email supplied, would bounce (bad format, no mail service, or recipient rejected) | `200` | `{"email":"...","valid":false,"bounce":"yes","disposable":"no","mx_records":[...],"mx_check":{...},"smtp_check":{...}}` |
 | Rate-limited (over limit for this IP) | `429` (+ `Retry-After` header) | `{..., "error":"Rate limit exceeded for IP address (...): ..."}` |
 | Banned IP, or client cert not authorized | `403` | `{..., "error":"Your IP address (...) has been permanently blocked ..."}` / `"client certificate not authorized"` |
-| API key missing/wrong (only when `VALIDATOR_API_KEY` set) | `401` | `{..., "error":"unauthorized: missing or invalid API key"}` |
+| API key missing/wrong (only when `VALIDATOR_API_KEY`/`VALIDATOR_API_KEY_HASH` set) | `401` | `{..., "error":"unauthorized: missing or invalid API key"}` |
 | Body over 1 MiB | `413` | `{..., "error":"request body too large (max 1 MiB)"}` |
 | `email` field missing from the body | `400` | `{"email":"","valid":false,"bounce":"yes","disposable":"no","mx_records":[],"mx_check":{"status":"skipped"},"smtp_check":{"status":"skipped"},"error":"missing \"email\" value in request body"}` |
 | Malformed JSON body | `400` | `{"email":"","valid":false,"bounce":"yes","disposable":"no","mx_records":[],"mx_check":{"status":"skipped"},"smtp_check":{"status":"skipped"},"error":"invalid JSON body, expected ..."}` |
@@ -438,7 +440,7 @@ rate limit on this endpoint — see
    (implicit MX). The probe connects to port 25 from this server,
    sends a proper FQDN `EHLO` (sender domain), `MAIL FROM`, and
    `RCPT TO` for your address, then disconnects with `QUIT` —
-   **before `DATA`, so no email is ever sent** (6-second timeout;
+   **before `DATA`, so no email is ever sent** (4-second timeout, `MX_PROBE_TIMEOUT`;
    `STARTTLS` is attempted if the server demands it before `MAIL`).
    Disable with `MX_PROBE=off`.
 7. **Relay handshake probe** (`smtpHandshakeCheck`, `smtp_check`): if
@@ -500,14 +502,15 @@ Examples (verified live):
   lookup may have failed/timed out (15 seconds). When the relay check
   is enabled its verdict (plus the direct probe / DNS resolution in
   step 6) distinguishes most of these in `bounce`.
-- **Latency:** MX lookups are cached (5 min positive / 60s negative)
-  and the relay probe only starts if the direct probe hasn't
-  answered conclusively within 2 seconds — typically 1–3 seconds
-  end-to-end, and repeat checks of the same domain are DNS-free.
-  Both probes cap their TCP connect at 3 seconds.
-  Worst case is bounded by the probe timeouts (6s each) when a
-  server is unreachable/blocked and the verdict falls back to MX
-  presence.
+- **Latency:** MX lookups and implicit-host resolutions are cached
+  (5 min positive / 60s negative) and run in parallel, and the relay
+  probe only starts if the direct probe hasn't answered conclusively
+  within 2 seconds — typically 1–3 seconds end-to-end, and repeat
+  checks of the same domain are DNS-free. Both probes cap their TCP
+  connect at 3 seconds. Worst case for a domain whose DNS answers
+  slowly (some routers take ~3s even to return NXDOMAIN) plus an
+  unreachable/tarpitting mail server is bounded by the DNS/probe
+  timeouts, and the verdict then falls back to MX presence.
 - **Keep the SMTP password secret:** pass it only via the
   `SMTP_PASSWORD` environment variable / `.env` file — never
   hard-code it in `main.go`, commit it, or share it. If it was ever

@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,8 +47,9 @@ func main() {
 	case "off", "false", "0", "no":
 		mxProbeEnabled = false
 	}
+	mxProbeTimeout = loadMXProbeTimeout()
 	if mxProbeEnabled {
-		log.Printf("Direct MX probe enabled (set MX_PROBE=off to disable)")
+		log.Printf("Direct MX probe enabled (timeout %s; MX_PROBE_TIMEOUT=<seconds> to change, MX_PROBE=off to disable)", mxProbeTimeout)
 	} else {
 		log.Printf("Direct MX probe disabled (MX_PROBE=off)")
 	}
@@ -85,7 +88,13 @@ func main() {
 		log.Printf("Proxy headers NOT trusted: client identity is the TCP peer (set TRUST_PROXY_HEADERS=true only when the frontend is the sole caller, e.g. localhost dev)")
 	}
 
-	if v := strings.TrimSpace(os.Getenv("VALIDATOR_API_KEY")); v != "" {
+	if h := strings.TrimSpace(os.Getenv("VALIDATOR_API_KEY_HASH")); h != "" {
+		if raw, err := hex.DecodeString(h); err != nil || len(raw) != sha256.Size {
+			log.Fatalf("VALIDATOR_API_KEY_HASH must be 64 hex characters (SHA256 of the API key)")
+		}
+		validatorAPIKey = "sha256:" + strings.ToLower(h)
+		log.Printf("API key auth enabled (SHA256 hash mode: callers send X-API-Key, only its hash is stored here)")
+	} else if v := strings.TrimSpace(os.Getenv("VALIDATOR_API_KEY")); v != "" {
 		validatorAPIKey = v
 		log.Printf("API key auth enabled (callers must send X-API-Key)")
 	}
@@ -248,22 +257,31 @@ func validateEmailHandler(w http.ResponseWriter, r *http.Request) {
 		var nullMX bool
 		mailHost := ""
 		if domain, ok := emailDomain(email); ok {
-
+			hctx, hcancel := context.WithTimeout(r.Context(), 3*time.Second)
+			hostCh := make(chan bool, 1)
+			lf := lookupHostFunc
+			go func() {
+				ips, err := lf(hctx, domain)
+				hostCh <- err == nil && len(ips) > 0
+			}()
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			full := lookupMXRecordsFull(ctx, domain)
 			cancel()
 			resp.MXRecords = full.records
 			nullMX = full.nullMX
+			received := false
 			switch {
 			case len(full.records) > 0:
 				mailHost = full.records[0].Host
 			case !nullMX:
-
-				hctx, hcancel := context.WithTimeout(r.Context(), 5*time.Second)
-				if ips, err := lookupHostFunc(hctx, domain); err == nil && len(ips) > 0 {
+				if <-hostCh {
 					mailHost = domain
 				}
-				hcancel()
+				received = true
+			}
+			hcancel()
+			if !received {
+				<-hostCh
 			}
 		}
 		mxPassed := mailHost != "" && !nullMX
@@ -301,7 +319,7 @@ func validateEmailHandler(w http.ResponseWriter, r *http.Request) {
 			defer cancelRelay()
 			directCh := make(chan mxCheckResult, 1)
 			go func() {
-				directCh <- directProbeFunc(r.Context(), mailHost, "25", email, directProbeFrom(), 6*time.Second)
+				directCh <- directProbeFunc(r.Context(), mailHost, "25", email, directProbeFrom(), mxProbeTimeout)
 			}()
 			launchRelay := func() chan smtpCheckResult {
 				ch := make(chan smtpCheckResult, 1)
@@ -706,16 +724,70 @@ func customDNSResolver(server string) *net.Resolver {
 
 var mxProbeEnabled = true
 
+var mxProbeTimeout = 4 * time.Second
+
+func loadMXProbeTimeout() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("MX_PROBE_TIMEOUT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 4 * time.Second
+}
+
 var directProbeFunc = probeMXHost
 
-var lookupHostFunc = func(ctx context.Context, name string) ([]string, error) {
+type hostResolveCacheEntry struct {
+	ok      bool
+	expires time.Time
+}
 
+var hostResolveCache = struct {
+	sync.Mutex
+	entries map[string]hostResolveCacheEntry
+}{entries: make(map[string]hostResolveCacheEntry)}
+
+func resetHostResolveCache() {
+	hostResolveCache.Lock()
+	hostResolveCache.entries = make(map[string]hostResolveCacheEntry)
+	hostResolveCache.Unlock()
+}
+
+var lookupHostFunc = func(ctx context.Context, name string) ([]string, error) {
+	key := strings.ToLower(name)
+	hostResolveCache.Lock()
+	if e, hit := hostResolveCache.entries[key]; hit {
+		if time.Now().Before(e.expires) {
+			hostResolveCache.Unlock()
+			if e.ok {
+				return []string{name}, nil
+			}
+			return nil, errors.New("host does not resolve (cached)")
+		}
+		delete(hostResolveCache.entries, key)
+	}
+	hostResolveCache.Unlock()
+	var ips []string
+	var err error
 	if r, ok := defaultMXResolver.(interface {
 		LookupHost(context.Context, string) ([]string, error)
 	}); ok {
-		return r.LookupHost(ctx, name)
+		ips, err = r.LookupHost(ctx, name)
+	} else {
+		ips, err = net.DefaultResolver.LookupHost(ctx, name)
 	}
-	return net.DefaultResolver.LookupHost(ctx, name)
+	ttl := 60 * time.Second
+	resolved := err == nil && len(ips) > 0
+	if resolved {
+		ttl = 5 * time.Minute
+	}
+	hostResolveCache.Lock()
+	if len(hostResolveCache.entries) >= mxCacheMaxEntries {
+		hostResolveCache.entries = make(map[string]hostResolveCacheEntry)
+	}
+	hostResolveCache.entries[key] = hostResolveCacheEntry{ok: resolved, expires: time.Now().Add(ttl)}
+	hostResolveCache.Unlock()
+	return ips, err
 }
 
 const maxConcurrentSMTPChecks = 32
@@ -1792,7 +1864,13 @@ func withAPIKeyAuth(next http.Handler, key string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/health" {
 			got := r.Header.Get("X-API-Key")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(key)) != 1 {
+			ok := subtle.ConstantTimeCompare([]byte(got), []byte(key)) == 1
+			if strings.HasPrefix(key, "sha256:") {
+				want, err := hex.DecodeString(strings.TrimPrefix(key, "sha256:"))
+				sum := sha256.Sum256([]byte(got))
+				ok = err == nil && len(want) == sha256.Size && subtle.ConstantTimeCompare(sum[:], want) == 1
+			}
+			if !ok {
 				writeJSON(w, http.StatusUnauthorized, errorResponse("unauthorized: missing or invalid API key"))
 				return
 			}
