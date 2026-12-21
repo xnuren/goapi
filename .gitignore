@@ -1,0 +1,12 @@
+# Secrets — never commit the SMTP password file
+.env
+
+# mTLS keys/certs — issued per host, keep on the server only, never commit
+*.key
+mtls/
+certs/
+
+# Built binaries (go build -o ...)
+server
+goapi-server
+goapi-server-v*
