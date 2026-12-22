@@ -252,10 +252,19 @@ func validateEmailHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isJWECompact(email) {
-		plain, derr := decryptEmailPayload(email)
+		plain, jti, derr := decryptEmailPayloadWithJTI(email)
 		if derr != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse(derr.Error()))
 			return
+		}
+		if jti != "" {
+			replayed, rerr := recordJWEJTI(r.Context(), jti)
+			if rerr != nil {
+				log.Printf("JWE replay check failed (allowing): %v", rerr)
+			} else if replayed {
+				writeJSON(w, http.StatusBadRequest, errorResponse("encrypted email payload replay detected"))
+				return
+			}
 		}
 		email = plain
 	}
@@ -1921,74 +1930,123 @@ func isJWECompact(s string) bool {
 
 const jweFreshnessWindow = 5 * time.Minute
 
-func decryptEmailPayload(token string) (string, error) {
+func decryptEmailPayloadWithJTI(token string) (string, string, error) {
 	if validatorEncryptionKey == nil {
-		return "", errors.New("encrypted email payload received but decryption is not configured")
+		return "", "", errors.New("encrypted email payload received but decryption is not configured")
 	}
 	invalid := errors.New("invalid encrypted email payload")
 	parts := strings.Split(token, ".")
 	if len(parts) != 5 {
-		return "", invalid
+		return "", "", invalid
 	}
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	var header struct {
 		Alg string `json:"alg"`
 		Enc string `json:"enc"`
 	}
 	if json.Unmarshal(headerBytes, &header) != nil || header.Alg != "RSA-OAEP-256" || header.Enc != "A256GCM" {
-		return "", invalid
+		return "", "", invalid
 	}
 	encKey, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	iv, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	ciphertext, err := base64.RawURLEncoding.DecodeString(parts[3])
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	tag, err := base64.RawURLEncoding.DecodeString(parts[4])
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	cek, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, validatorEncryptionKey, encKey, nil)
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	block, err := aes.NewCipher(cek)
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	plain, err := gcm.Open(nil, iv, append(ciphertext, tag...), []byte(parts[0]))
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	var payload struct {
 		Email          string `json:"email"`
 		GenerationTime string `json:"generationtime"`
+		JTI            string `json:"jti"`
 	}
 	if json.Unmarshal(plain, &payload) != nil || payload.Email == "" {
-		return "", invalid
+		return "", "", invalid
+	}
+	if len(payload.JTI) > 128 {
+		return "", "", invalid
 	}
 	genTime, err := time.Parse(time.RFC3339Nano, payload.GenerationTime)
 	if err != nil {
-		return "", invalid
+		return "", "", invalid
 	}
 	age := time.Since(genTime)
 	if age > jweFreshnessWindow || age < -jweFreshnessWindow {
-		return "", errors.New("encrypted email payload expired")
+		return "", "", errors.New("encrypted email payload expired")
 	}
-	return payload.Email, nil
+	return payload.Email, payload.JTI, nil
+}
+
+func decryptEmailPayload(token string) (string, error) {
+	email, _, err := decryptEmailPayloadWithJTI(token)
+	return email, err
+}
+
+// recordJWEJTI atomically records a JWE token id in the shared Redis
+// (SET NX EX freshness window + 60s cushion). Reports true when the id
+// was already recorded (replay within the freshness window). Fail-open:
+// when Redis is not configured nothing is recorded and no replay is reported.
+func recordJWEJTI(ctx context.Context, jti string) (bool, error) {
+	if sharedBanChecker == nil {
+		return false, nil
+	}
+	ttl := int(jweFreshnessWindow.Seconds()) + 60
+	body, err := json.Marshal([][]string{{"SET", "jwe:jti:" + jti, "1", "NX", "EX", strconv.Itoa(ttl)}})
+	if err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sharedBanChecker.baseURL+"/pipeline", strings.NewReader(string(body)))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+sharedBanChecker.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := sharedBanChecker.client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return false, fmt.Errorf("redis pipeline status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var out []struct {
+		Result *string `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false, err
+	}
+	if len(out) == 0 {
+		return false, fmt.Errorf("redis pipeline empty response")
+	}
+	return out[0].Result == nil, nil
 }
 
 func withAPIKeyAuth(next http.Handler, key string) http.Handler {

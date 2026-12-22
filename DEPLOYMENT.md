@@ -170,6 +170,8 @@ RATE_LIMIT_WINDOW=24h
 RATE_LIMIT_MAX_STRIKES=5
 ```
 
+> **Clock synchronization (NTP) is required:** JWE payloads carry a `generationtime` that the validator requires to be within ±5 minutes (`jweFreshnessWindow`). Keep both VMs NTP-synchronized (`chronyd` is installed in §2 — verify with `chronyc tracking` / `timedatectl status`) or legitimate checks will fail as expired. Replay protection (unique `jti` per payload, recorded in Redis for the freshness window) also depends on the payload timestamp, so drift breaks both checks. The same applies locally when the frontend and validator run on different machines.
+
 `/etc/systemd/system/reru-backend.service`:
 
 ```ini
