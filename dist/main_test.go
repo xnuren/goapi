@@ -3,10 +3,15 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1382,6 +1387,122 @@ func TestWithAPIKeyAuthHashMode(t *testing.T) {
 	}
 	if called != 1 {
 		t.Errorf("inner called %d times, want 1", called)
+	}
+}
+
+func encryptJWEForTest(t *testing.T, pub *rsa.PublicKey, email string, genTime time.Time) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]string{
+		"email":          email,
+		"generationtime": genTime.Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RSA-OAEP-256","enc":"A256GCM","version":"1"}`))
+	cek := make([]byte, 32)
+	if _, err := rand.Read(cek); err != nil {
+		t.Fatalf("rand cek: %v", err)
+	}
+	wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, cek, nil)
+	if err != nil {
+		t.Fatalf("wrap cek: %v", err)
+	}
+	block, err := aes.NewCipher(cek)
+	if err != nil {
+		t.Fatalf("aes: %v", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("gcm: %v", err)
+	}
+	iv := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(iv); err != nil {
+		t.Fatalf("rand iv: %v", err)
+	}
+	sealed := gcm.Seal(nil, iv, payload, []byte(header))
+	ciphertext, tag := sealed[:len(sealed)-16], sealed[len(sealed)-16:]
+	enc := base64.RawURLEncoding.EncodeToString
+	return strings.Join([]string{
+		header,
+		enc(wrapped),
+		enc(iv),
+		enc(ciphertext),
+		enc(tag),
+	}, ".")
+}
+
+func TestDecryptEmailPayloadRoundtrip(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	orig := validatorEncryptionKey
+	validatorEncryptionKey = key
+	t.Cleanup(func() { validatorEncryptionKey = orig })
+
+	now := time.Now()
+	token := encryptJWEForTest(t, &key.PublicKey, "user@mailinator.com", now)
+	got, err := decryptEmailPayload(token)
+	if err != nil || got != "user@mailinator.com" {
+		t.Fatalf("decrypt = %q, %v; want user@mailinator.com, nil", got, err)
+	}
+
+	stale := encryptJWEForTest(t, &key.PublicKey, "user@mailinator.com", now.Add(-time.Hour))
+	if _, err := decryptEmailPayload(stale); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("stale token err=%v, want expired", err)
+	}
+
+	parts := strings.Split(token, ".")
+	if parts[3][0] == 'A' {
+		parts[3] = "B" + parts[3][1:]
+	} else {
+		parts[3] = "A" + parts[3][1:]
+	}
+	if _, err := decryptEmailPayload(strings.Join(parts, ".")); err == nil {
+		t.Fatal("tampered token: want error, got nil")
+	}
+
+	validatorEncryptionKey = nil
+	if _, err := decryptEmailPayload(token); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("no key configured err=%v, want not-configured error", err)
+	}
+}
+
+func TestValidateEmailHandlerJWE(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	orig := validatorEncryptionKey
+	validatorEncryptionKey = key
+	t.Cleanup(func() { validatorEncryptionKey = orig })
+
+	stubMXResolver(t, fakeMXResolver{records: []*net.MX{{Host: "mx1.example.com.", Pref: 10}}})
+	stubLookupHost(t, []string{"192.0.2.1"}, nil)
+
+	post := func(emailField string) (int, validateResponse) {
+		req := httptest.NewRequest("POST", "/validate/email", strings.NewReader(`{"email":"`+emailField+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		validateEmailHandler(rec, req)
+		var resp validateResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return rec.Code, resp
+	}
+
+	token := encryptJWEForTest(t, &key.PublicKey, "user@mailinator.com", time.Now())
+	code, resp := post(token)
+	if code != http.StatusOK {
+		t.Fatalf("JWE request status=%d, want 200 (resp: %+v)", code, resp)
+	}
+	if resp.Email != "user@mailinator.com" || resp.Disposable != "yes" {
+		t.Errorf("JWE response email/disposable = %q/%q, want user@mailinator.com/yes", resp.Email, resp.Disposable)
+	}
+
+	stale := encryptJWEForTest(t, &key.PublicKey, "user@mailinator.com", time.Now().Add(-time.Hour))
+	if code, _ := post(stale); code != http.StatusBadRequest {
+		t.Errorf("stale JWE status=%d, want 400", code)
 	}
 }
 

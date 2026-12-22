@@ -1,0 +1,11 @@
+2026/12/23 01:47:42 SMTP handshake check enabled: 87.232.72.4:25 (user=mail@mailserver-00095.com, from=mail@mailserver-00095.com)
+2026/12/23 01:47:42 Direct MX probe enabled (timeout 4s; MX_PROBE_TIMEOUT=<seconds> to change, MX_PROBE=off to disable)
+2026/12/23 01:47:42 MX resolver: using custom DNS server 1.1.1.1
+2026/12/23 01:47:42 Rate limiting enabled: 20 checks per 24h0m0s per IP (permanent ban after >5 blocked attempts)
+2026/12/23 01:47:42 Shared Redis ban check enabled (ban:{ip} via Upstash REST)
+2026/12/23 01:47:42 Proxy headers trusted: X-Forwarded-For/X-Real-IP identify clients for rate limiting
+2026/12/23 01:47:42 API key auth enabled (SHA256 hash mode: callers send X-API-Key, only its hash is stored here)
+2026/12/23 01:47:42 JWE email decryption enabled (RSA-OAEP-256/A256GCM, VALIDATOR_ENCRYPTION_KEY_PATH)
+2026/12/23 01:47:42 warning: serving plain HTTP - proxy headers are only honoured with TRUST_PROXY_HEADERS=true or mTLS; enable mTLS (TLS_CERT_PATH/TLS_KEY_PATH/MTLS_CA_PATH) before exposing this server
+2026/12/23 01:47:42 email validation API listening on http://localhost:5834
+2026/12/23 01:47:42 POST http://localhost:5834/validate/email  {"email": "..."}

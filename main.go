@@ -3,6 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -10,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -97,6 +102,13 @@ func main() {
 	} else if v := strings.TrimSpace(os.Getenv("VALIDATOR_API_KEY")); v != "" {
 		validatorAPIKey = v
 		log.Printf("API key auth enabled (callers must send X-API-Key)")
+	}
+
+	if encKey, err := loadValidatorEncryptionKey(); err != nil {
+		log.Fatalf("validator encryption key: %v", err)
+	} else if encKey != nil {
+		validatorEncryptionKey = encKey
+		log.Printf("JWE email decryption enabled (RSA-OAEP-256/A256GCM, VALIDATOR_ENCRYPTION_KEY_PATH)")
 	}
 
 	if envBoolTrue("PROBE_ALLOW_PRIVATE_HOSTS") {
@@ -237,6 +249,15 @@ func validateEmailHandler(w http.ResponseWriter, r *http.Request) {
 	if !present {
 		writeJSON(w, http.StatusBadRequest, errorResponse(`missing "email" value in request body`))
 		return
+	}
+
+	if isJWECompact(email) {
+		plain, derr := decryptEmailPayload(email)
+		if derr != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse(derr.Error()))
+			return
+		}
+		email = plain
 	}
 
 	email = strings.TrimSpace(email)
@@ -1856,6 +1877,119 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 var validatorAPIKey string
+
+var validatorEncryptionKey *rsa.PrivateKey
+
+func loadValidatorEncryptionKey() (*rsa.PrivateKey, error) {
+	path := strings.TrimSpace(os.Getenv("VALIDATOR_ENCRYPTION_KEY_PATH"))
+	if path == "" {
+		return nil, nil
+	}
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, errors.New("no PEM block found")
+	}
+	if parsed, perr := x509.ParsePKCS8PrivateKey(block.Bytes); perr == nil {
+		key, ok := parsed.(*rsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("private key is not RSA")
+		}
+		return key, nil
+	}
+	return x509.ParsePKCS1PrivateKey(block.Bytes)
+}
+
+func isJWECompact(s string) bool {
+	if strings.Contains(s, "@") {
+		return false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 5 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+	}
+	return true
+}
+
+const jweFreshnessWindow = 5 * time.Minute
+
+func decryptEmailPayload(token string) (string, error) {
+	if validatorEncryptionKey == nil {
+		return "", errors.New("encrypted email payload received but decryption is not configured")
+	}
+	invalid := errors.New("invalid encrypted email payload")
+	parts := strings.Split(token, ".")
+	if len(parts) != 5 {
+		return "", invalid
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", invalid
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		Enc string `json:"enc"`
+	}
+	if json.Unmarshal(headerBytes, &header) != nil || header.Alg != "RSA-OAEP-256" || header.Enc != "A256GCM" {
+		return "", invalid
+	}
+	encKey, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", invalid
+	}
+	iv, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return "", invalid
+	}
+	ciphertext, err := base64.RawURLEncoding.DecodeString(parts[3])
+	if err != nil {
+		return "", invalid
+	}
+	tag, err := base64.RawURLEncoding.DecodeString(parts[4])
+	if err != nil {
+		return "", invalid
+	}
+	cek, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, validatorEncryptionKey, encKey, nil)
+	if err != nil {
+		return "", invalid
+	}
+	block, err := aes.NewCipher(cek)
+	if err != nil {
+		return "", invalid
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", invalid
+	}
+	plain, err := gcm.Open(nil, iv, append(ciphertext, tag...), []byte(parts[0]))
+	if err != nil {
+		return "", invalid
+	}
+	var payload struct {
+		Email          string `json:"email"`
+		GenerationTime string `json:"generationtime"`
+	}
+	if json.Unmarshal(plain, &payload) != nil || payload.Email == "" {
+		return "", invalid
+	}
+	genTime, err := time.Parse(time.RFC3339Nano, payload.GenerationTime)
+	if err != nil {
+		return "", invalid
+	}
+	age := time.Since(genTime)
+	if age > jweFreshnessWindow || age < -jweFreshnessWindow {
+		return "", errors.New("encrypted email payload expired")
+	}
+	return payload.Email, nil
+}
 
 func withAPIKeyAuth(next http.Handler, key string) http.Handler {
 	if key == "" {

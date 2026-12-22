@@ -160,6 +160,8 @@ HTTP_BIND_ADDR=<VM2_PRIVATE_IP>
 TRUST_PROXY_HEADERS=true
 # Auth: Go stores ONLY the hash; VM1 sends the raw key
 VALIDATOR_API_KEY_HASH=<KEY_HASH from 3.2>
+# JWE payload decryption: private key stays on this VM; public cert goes to VM1
+VALIDATOR_ENCRYPTION_KEY_PATH=/opt/reru-backend/validator-encryption.key
 # Optional shared ban list (read-only) + own rate limiting
 UPSTASH_REDIS_REST_URL=<same Upstash URL as frontend>
 UPSTASH_REDIS_REST_TOKEN=<same Upstash token as frontend>
@@ -571,3 +573,44 @@ CA on VM1) and Nginx's validator server block can be dropped. The
 Nginx-terminated design above is what the current frontend code is
 built and tested against, so prefer it unless you have a reason to
 change both sides together.
+
+### Update: JWE payload encryption, frontend mTLS removed, Turnstile
+
+The frontend no longer uses mTLS (previous section) — it fetches this API over
+plain HTTPS (Node fetch) with the API key header. The Nginx block above must
+therefore not require a client certificate for the validator host:
+
+    ssl_verify_client off;   # or: ssl_verify_client optional;
+
+otherwise Next.js requests are rejected with 400. `MTLS_CA_PATH` /
+`MTLS_ALLOWED_CLIENTS` on Go remain supported but unused in this setup.
+
+Email payload encryption (Adyen-style hybrid JWE) is now supported:
+
+- On VM2 (private key, `chmod 600`, never leaves this VM):
+
+      openssl req -x509 -newkey rsa:2048 -keyout validator-encryption.key \
+        -out validator-encryption.crt -days 3650 -nodes \
+        -subj "/CN=reru-validator-encryption"
+
+      # in /opt/reru-backend/.env:
+      VALIDATOR_ENCRYPTION_KEY_PATH=/opt/reru-backend/validator-encryption.key
+
+- On VM1: copy only `validator-encryption.crt` and set
+  `VALIDATOR_ENCRYPTION_CERT_PATH=<path to crt>` in the frontend env. The Next
+  action then sends `{"email":"<jwe>"}` instead of the plaintext email.
+- Go detects a 5-segment compact JWE, unwraps the RSA-OAEP-256 content key,
+  decrypts `{"email","generationtime"}` and requires generationtime within
+  5 minutes (tampered/expired tokens → 400). If the env var is unset on Go,
+  plaintext emails are accepted (dev mode unchanged).
+- Interop verified with the frontend `jose` implementation (encrypt in Node,
+  decrypt in Go, fresh/stale/plaintext cases).
+
+Also on the frontend (VM1 env): `NEXT_PUBLIC_TURNSTILE_SITE_KEY` +
+`TURNSTILE_SECRET_KEY` (Cloudflare Turnstile, invisible widget, verified
+server-side before rate-limit counters; blank secret skips verification).
+The frontend must hold the **raw** `VALIDATOR_API_KEY` — if only
+`VALIDATOR_API_KEY_HASH` is set there, its hash fallback sends the hash itself
+and Go (hash mode) answers 401. The SHA-keyed frontend result cache was
+removed: repeat checks re-probe the validator and still count against the
+20/24h limits.
